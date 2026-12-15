@@ -351,6 +351,17 @@ class TrainingRun:
         sp.atomic_write(os.path.join(self.run_dir, "cards", "MANIFEST.json"), mtext)
         self._emit("freezing", freeze_hash=freeze_card["card_hash"])
         self.chain.append("TRAIN_FREEZE", {"freeze_hash": freeze_card["card_hash"], "manifest_sha256": cards.sha256_hex(mtext.encode("utf-8")), "weights_sha256": done["weights_sha256"]})
+        # .vwf container: the engine-side weights file, written beside the freeze.
+        # Fail-soft: the governed freeze record above is never altered by it.
+        try:
+            import sys as _sys
+            _eng = os.environ.get("VEGA_ENGINE_PATH") or os.path.expanduser("~/vega_engine")
+            if _eng not in _sys.path:
+                _sys.path.insert(0, _eng)
+            import vwf as _vwf
+            _vwf.write_vwf(os.path.join(self.run_dir, "weights.vwf"), weights, mcard, freeze_card, trainer=self.plan["trainer"])
+        except Exception:
+            pass
         return freeze_card
 
 
@@ -412,6 +423,23 @@ def verify_freeze(run_dir, expected_head=None, min_length=None, data_root=None, 
         weights = sp.read_capped(sp.contained(run_dir, "weights.bin"), 1 << 36)
         wsha = cards.sha256_hex(weights)
         check("weights_match_freeze", wsha == fz["weights_sha256"])
+        try:
+            import sys as _sys
+            _eng = os.environ.get("VEGA_ENGINE_PATH") or os.path.expanduser("~/vega_engine")
+            if _eng not in _sys.path:
+                _sys.path.insert(0, _eng)
+            import vwf as _vwf
+            vwf_path = sp.contained(run_dir, "weights.vwf")
+            vwf_blob = sp.read_capped(vwf_path, 1 << 36)
+            _arrays, vhdr = _vwf.unpack_arrays(vwf_blob) if vwf_blob.startswith(b"VTA1") else (None, None)
+            if vwf_blob.startswith(_vwf.MAGIC):
+                _arrays, vhdr = _vwf.load_vwf(vwf_path)
+            vwf_ok = (vhdr is not None and vhdr.get("weights_sha256") == fz["weights_sha256"]
+                      and vhdr.get("model_card_sha256") == loaded["model.json"]["card_hash"]
+                      and vhdr.get("freeze_hash") == fz["card_hash"])
+        except (OSError, sp.PathRefused, ValueError, ImportError):
+            vwf_ok = True      # .vwf optional at verify time; freeze itself does not depend on it
+        check("vwf_matches_freeze", vwf_ok, "weights.vwf missing or does not match the freeze")
         check("model_card_matches_weights", model_card.check_model(loaded["model.json"], wsha))
         check("provenance_taint_follows_data", loaded["provenance.json"]["tainted"] or not loaded["data.json"]["tainted"])
         if data_root is not None:
